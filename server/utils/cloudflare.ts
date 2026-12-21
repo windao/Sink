@@ -1,23 +1,45 @@
-import type { H3Event } from 'h3'
+import { retry } from 'es-toolkit/function'
 import type { Compilable } from 'kysely'
+import type { H3Event } from 'nitro/h3'
+import { createError } from 'nitro/h3'
 
-export function useWAE(event: H3Event, query: Compilable) {
-  const { cfAccountId, cfApiToken } = useRuntimeConfig(event)
-  if (!cfAccountId || !cfApiToken)
-    return { data: [] }
+import { compileAnalyticsQuery } from './analytics-sql'
+import { getCloudflareEnv } from './bindings'
 
-  const compiledQuery = compileAnalyticsQuery(query)
+export async function useWAE<Row extends Record<string, unknown>>(
+  event: H3Event,
+  query: Compilable<Row>,
+) {
+  const binding = getCloudflareEnv(event)?.ANALYTICS_SQL
+  if (!binding) return { data: [] }
 
-  if (import.meta.dev)
-    console.info('useWAE', compiledQuery)
-
-  return $fetch(`https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/analytics_engine/sql`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${cfApiToken}`,
-    },
-    body: compiledQuery,
-    retry: 1,
-    retryDelay: 100, // ms
-  })
+  const request = compileAnalyticsQuery(query)
+  try {
+    return await retry(() => binding.query<Row>(request), {
+      retries: 1,
+      delay: 100,
+      shouldRetry: (error, attempt) =>
+        attempt === 0 &&
+        typeof error === 'object' &&
+        error !== null &&
+        'retryable' in error &&
+        error.retryable === true,
+    })
+  } catch (error) {
+    // Binding errors can echo private filter values in error messages.
+    const metadata =
+      error && typeof error === 'object'
+        ? {
+            status: 'status' in error ? error.status : undefined,
+            code: 'code' in error ? error.code : undefined,
+            retryable: 'retryable' in error ? error.retryable : undefined,
+          }
+        : {}
+    console.error('[analytics] ANALYTICS_SQL query failed', metadata)
+    throw createError({
+      status: 502,
+      statusText:
+        'Analytics query failed. Verify the ANALYTICS_SQL binding and dataset configuration.',
+    })
+  }
 }
